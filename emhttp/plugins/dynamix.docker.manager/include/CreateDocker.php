@@ -128,6 +128,7 @@ HTML;
 if (isset($_POST['contName'])) {
   $postXML = postToXML($_POST, true);
   $dry_run = isset($_POST['dryRun']) && $_POST['dryRun']=='true';
+  if (!$dry_run && !headers_sent()) header('X-Accel-Buffering: no');
   $existing = _var($_POST,'existingContainer',false);
   $create_paths = $dry_run ? false : true;
   // Get the command line
@@ -174,7 +175,7 @@ if (isset($_POST['contName'])) {
     // Pull image
     if (!pullImage($Name, $Repository)) {
       dockerUIBlockerScript(false);
-      echo '<div style="text-align:center"><button type="button" onclick="done()">'._('Done').'</button></div><br>';
+      echo '<div style="text-align:center"><button type="button" onclick="window.parent.done()">'._('Done').'</button></div><br>';
       goto END;
     }
   }
@@ -228,7 +229,7 @@ if (isset($_POST['contName'])) {
   if ($startContainer) addRoute($Name); // add route for remote WireGuard access
 
   dockerUIBlockerScript(false);
-  echo '<div style="text-align:center"><button type="button" onclick="openTerminal(\'docker\',\''.addslashes($Name).'\',\'.log\')">'._('View Container Log').'</button> <button type="button" onclick="done()">'._('Done').'</button></div><br>';
+  echo '<div style="text-align:center"><button type="button" data-container="'.htmlspecialchars($Name, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8').'" onclick="window.parent.openTerminal(\'docker\',this.dataset.container,\'.log\')">'._('View Container Log').'</button> <button type="button" onclick="window.parent.done()">'._('Done').'</button></div><br>';
   goto END;
 }
 
@@ -257,9 +258,8 @@ if (isset($_POST['updateContainer']) || isset($_GET['updateContainer'])){
   }
   $invalidContainers = [];
   foreach ($containers as $value) {
-    $value = unscript(urldecode((string)$value));
-    if (!preg_match('/\\A[A-Za-z0-9][A-Za-z0-9 ._-]*\\z/D',$value)) {
-      $invalidContainers[] = $value;
+    if (!is_string($value) || !preg_match('/\\A[A-Za-z0-9][A-Za-z0-9 ._-]*\\z/D',$value)) {
+      $invalidContainers[] = is_string($value) ? $value : '[unsupported value]';
       continue;
     }
     $tmpl = $DockerTemplates->getUserTemplate($value);
@@ -329,9 +329,13 @@ if (isset($_POST['updateContainer']) || isset($_GET['updateContainer'])){
   }
   if ($invalidContainers) {
     $invalid = [];
-    foreach ($invalidContainers as $container) $invalid[] = addslashes(htmlspecialchars($container,ENT_QUOTES | ENT_SUBSTITUTE,'UTF-8'));
+    foreach ($invalidContainers as $container) {
+      $display = json_encode($container,JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+      $invalid[] = htmlspecialchars($display,ENT_QUOTES | ENT_SUBSTITUTE,'UTF-8');
+    }
     if ($echo) {
-      echo "<script>addLog('<p class=\"error\"><b>"._('Invalid container name').":</b> ".implode(', ',$invalid)."</p>');</script>";
+      $message = '<p class="error"><b>'._('Invalid container name').':</b> '.implode(', ',$invalid).'</p>';
+      echo '<script>addLog('.json_encode($message,JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE).');</script>';
       @flush();
     } else {
       http_response_code(400);
@@ -833,7 +837,9 @@ function removeConfig(num) {
   $('input[name="contName"]').trigger('change'); // signal change
 }
 
-function prepareConfig(form) {
+function prepareConfig(form, submitter) {
+  var progress = document.getElementById('dockerInstallProgress');
+  if (!progress.hidden) return false;
   var types = [], values = [], targets = [], vcpu = [];
   var myMAC = $(form).find('input[name="contMyMAC"]').val().trim().replaceAll('-', ':').toLowerCase();
   $(form).find('input[name="contMyMAC"]').val(myMAC);
@@ -845,6 +851,13 @@ function prepareConfig(form) {
   }
   $(form).find('input[id^="box"]').each(function(){if ($(this).prop('checked')) vcpu.push($('#'+$(this).prop('id').replace('box','cpu')).text());});
   form.contCPUset.value = vcpu.join(',');
+  if (submitter?.name !== 'dryRun') {
+    // Keep the WebGUI document loaded while the separate response streams logs.
+    form.action = '/plugins/dynamix.docker.manager/include/CreateDocker.php';
+    form.target = progress.name;
+    $('#canvas').hide();
+    progress.hidden = false;
+  }
   return true;
 }
 
@@ -996,8 +1009,9 @@ if (isset($xml["Config"])) {
 }
 ?>
 
+<link rel="stylesheet" href="<?php autov('/plugins/dynamix.docker.manager/sheets/AddContainer.css'); ?>">
 <div id="canvas">
-<form markdown="1" method="POST" autocomplete="off" onsubmit="return prepareConfig(this)">
+<form markdown="1" method="POST" autocomplete="off" onsubmit="return prepareConfig(this, event.submitter)">
 <input type="hidden" name="csrf_token" value="<?=$var['csrf_token']?>">
 <input type="hidden" name="contCPUset" value="">
 <?if ($xmlType=='edit' && is_file($xmlTemplate) && dirname($xmlTemplate)==$dockerManPaths['templates-user']):?>
@@ -1582,6 +1596,7 @@ _(Privileged)_:
 
 </form>
 </div>
+<iframe id="dockerInstallProgress" name="dockerInstallProgress" title="_(Container installation progress)_" hidden></iframe>
 
 <form method="GET" id="formTemplate">
   <input type="hidden" id="xmlTemplate" name="xmlTemplate" value="">
